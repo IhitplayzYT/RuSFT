@@ -21,14 +21,14 @@ class VectorEntry:
     last_accessed: float = 0.0
 
 class TopicVectorDB:
-    def __init__(self,topic_name: str,embed_dim: int = 768,db_path: Optional[str] = None,idx_type: str = "flat"):
+    def __init__(self,topic_name: str,embed_dim: int = 384,db_path: Optional[str] = None,idx_type: str = "flat"):
         self.topic_name = topic_name
         self.embed_dim = embed_dim
         self.db_path = Path(db_path) if db_path else None
         self.idx_type = idx_type
         self.index = None
         self.entries: Dict[str, VectorEntry] = {}
-        self.id_to_idx: Dict[str, int] = {}
+        self.id_to_index: Dict[str, int] = {}
         self.next_id = 0
         self._init_index()
         if self.db_path and self.db_path.exists():  self.load()
@@ -112,12 +112,7 @@ class TopicVectorDB:
 
 
 class RouterVectorDB:
-    """
-    Special vector database for the router containing summarized vectors
-    from expert databases
-    """
-    
-    def __init__(self,embed_dim: int = 768,db_path: Optional[str] = None,promotion_threshold: int = 10,promotion_window: int = 100,max_entries: int = 10000):
+    def __init__(self,embed_dim: int = 384,db_path: Optional[str] = None,promotion_threshold: int = 10,promotion_window: int = 100,max_entries: int = 10000):
         self.embed_dim = embed_dim
         self.db_path = Path(db_path) if db_path else None
         self.promotion_threshold = promotion_threshold
@@ -239,8 +234,7 @@ class RouterVectorDB:
 
 class VectorDBWrangler:
     """ Handles topic specific DBs and the router DB with autopromotion """
-    
-    def __init__(self,topic_names: List[str],embed_dim: int = 768,base_db_path: str = "./data/vector_dbs",embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2",router_promotion_threshold: int = 10,router_promotion_window: int = 100):
+    def __init__(self,topic_names: List[str],embed_dim: int = 384,base_db_path: str = "./data/vector_dbs",embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2",router_promotion_threshold: int = 10,router_promotion_window: int = 100):
         self.topic_names = topic_names
         self.embed_dim = embed_dim
         self.base_db_path = Path(base_db_path)
@@ -282,39 +276,33 @@ class VectorDBWrangler:
         return self.router_db.batch_promote({topic: self.topic_dbs[topic] for topic in topics},num_per_topic,summary_method)
     
     def autoregress(self,interval: int = 10,num_promotions: int = 5) -> Dict[str, Any]:
-        """
-        Promote frequently accessed vectors after each interval of DB operations.
-        interval: Number of add/search operations required between runs.
-        Returns: Statistics
-        """
-        if interval <= 0: raise ValueError("interval must be a positive integer")
-        if num_promotions <= 0: raise ValueError("num_promotions must be a positive integer")
+        if interval <= 0: raise ValueError("interval must be positive")
+        if num_promotions <= 0: raise ValueError("num_promotions must be positive")
         op_last = self._op_cnt - self._last_autoreg
         if op_last < interval: return {"total_promoted": 0,"topics_promoted": 0,"promotion_results": {},"router_db_size": len(self.router_db.entries),"operations": self._op_cnt,"operations_since_last_run": op_last,"interval": interval,"promotion_due": False}
-        promotion_results = self.promote(num_per_topic=num_promotions,summary_method="centroid")
+        res = self.promote(num_per_topic=num_promotions,summary_method="centroid")
         self._last_autoreg = self._op_cnt
-        stats = {"total_promoted": sum(len(ids) for ids in promotion_results.values()),"topics_promoted": sum(bool(ids) for ids in promotion_results.values()),"promotion_results": promotion_results,"router_db_size": len(self.router_db.entries),"operations": self._op_cnt,"operations_since_last_run": op_last,"interval": interval,"promotion_due": True}
-        logger.info(f"Autoregression completed: {stats}")
+        stats = {"total_promoted": sum(len(ids) for ids in res.values()),"topics_promoted": sum(bool(ids) for ids in res.values()),"promotion_results": res,"router_db_size": len(self.router_db.entries),"operations": self._op_cnt,"operations_since_last_run": op_last,"interval": interval,"promotion_due": True}
+        logger.info(f"Autoreg completed: {stats}")
         return stats
     
     def get_topic_db(self, topic: str) -> TopicVectorDB: return self.topic_dbs.get(topic)
-    
     def get_router_db(self) -> RouterVectorDB: return self.router_db
     
     def save_all(self):
         for topic, db in self.topic_dbs.items(): db.save()
         self.router_db.save()
-        logger.info("Saved all vector databases")
+        logger.info("Saved all VDB")
     
     def load_all(self):
         for topic, db in self.topic_dbs.items():
             if db.db_path and db.db_path.exists(): db.load()
         if self.router_db.db_path and self.router_db.db_path.exists(): self.router_db.load()
-        logger.info("Loaded all vector databases")
+        logger.info("Loaded all VDB")
     
     def get_stats(self) -> Dict[str, Any]:
         stats = {"topic_dbs": {},"router_db": {"total_entries": len(self.router_db.entries),"promotion_history_length": len(self.router_db.promotion_history)}}
         for topic, db in self.topic_dbs.items():
-            frequent_entries = db.get_frequent_entries(threshold=5)
-            stats["topic_dbs"][topic] = {"total_entries": len(db.entries),"frequent_entries": len(frequent_entries),"total_accesses": sum(e.access_count for e in db.entries.values())}
+            freq_ent = db.get_frequent_entries(threshold=5)
+            stats["topic_dbs"][topic] = {"total_entries": len(db.entries),"frequent_entries": len(freq_ent),"total_accesses": sum(e.access_count for e in db.entries.values())}
         return stats

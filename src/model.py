@@ -20,15 +20,19 @@ class TopicConfig:
     weight: float = 1.0
 
 class Expert:
-    def __init__(self,cfg: TopicConfig,dev: str = "cuda",load_8bit: bool = True,load_4bit: bool = False):
+    def __init__(self,cfg: TopicConfig,dev: str = "cuda",load_8bit: bool = True,load_4bit: bool = False,lora_options: Optional[Dict[str, Any]] = None):
         self.cfg = cfg 
         self.dev = dev
         self.load_8bit = load_8bit
         self.load_4bit = load_4bit
+        self.lora_options = lora_options or {}
         self.model = None
         self.tokenizer = None
         self.peft_model = None
         self._load_model()
+
+    @property
+    def config(self): return self.cfg
         
     def _load_model(self):
         logger.info(f"Loading model: {self.cfg.name}")
@@ -37,14 +41,16 @@ class Expert:
             self.tokenizer.pad_token = self.tokenizer.eos_token
             self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
         bnb_conf = None
-        if self.load_8bit or self.load_4bit: bnb_conf = BitsAndBytesConfig(load_in_8bit=self.load_8bit,load_in_4bit=self.load_4bit,bnb_4bit_compute_dtype=torch.float16,bnb_4bit_use_double_quant=True,bnb_4bit_quant_type="nf4")
-        self.model = AutoModelForCausalLM.from_pretrained(self.cfg.model_path,quantization_config=bnb_conf,device_map="auto" if torch.cuda.is_available() else None,trust_remote_code=True,torch_dtype=torch.float16)
+        use_quantization = torch.cuda.is_available() and (self.load_8bit or self.load_4bit)
+        if use_quantization: bnb_conf = BitsAndBytesConfig(load_in_8bit=self.load_8bit,load_in_4bit=self.load_4bit,bnb_4bit_compute_dtype=torch.float16,bnb_4bit_use_double_quant=True,bnb_4bit_quant_type="nf4")
+        self.model = AutoModelForCausalLM.from_pretrained(self.cfg.model_path,quantization_config=bnb_conf,device_map="auto" if torch.cuda.is_available() else None,trust_remote_code=True,torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32)
         if self.cfg.lora_path and os.path.exists(self.cfg.lora_path):
             logger.info(f"Loading pretrained lora")
             self.peft_model = PeftModel.from_pretrained(self.model,self.cfg.lora_path,is_trainable=True)
         else:
             self.model = prepare_model_for_kbit_training(self.model)
-            self.peft_model = get_peft_model(self.model,  LoraConfig(r=16,lora_alpha=32,target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],lora_dropout=0.05,bias="none",task_type="CAUSAL_LM"))
+            options = {"r": self.lora_options.get("rank", 16), "lora_alpha": self.lora_options.get("alpha", 32), "target_modules": self.lora_options.get("target_modules", ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]), "lora_dropout": self.lora_options.get("dropout", 0.05), "bias": self.lora_options.get("bias", "none"), "task_type": "CAUSAL_LM"}
+            self.peft_model = get_peft_model(self.model, LoraConfig(**options))
         logger.info(f"{self.cfg.name} Model loaded")
     
     def get_model(self) -> PreTrainedModel: return self.peft_model
@@ -55,6 +61,13 @@ class Expert:
         logger.info(f"Saving lora")
         self.peft_model.save_pretrained(save_path)
         self.tokenizer.save_pretrained(save_path)
+
+    def load_lora(self, adapter_path: str):
+        adapter = Path(adapter_path)
+        if not adapter.exists(): raise FileNotFoundError(f"LoRA checkpoint not found: {adapter}")
+        self.peft_model = PeftModel.from_pretrained(self.model, str(adapter), is_trainable=False)
+        self.cfg.lora_path = str(adapter)
+        return self.peft_model
     
     def generate(self,prompt: str,max_new_tokens: int = 512,temperature: float = 0.7,top_p: float = 0.9,**kwargs) -> str:
         inputs = self.tokenizer(prompt, return_tensors="pt", padding=True, truncation=True)
@@ -134,14 +147,14 @@ class Router(nn.Module):
 
 class MoEModel:
     
-    def __init__(self,topic_configs: List[TopicConfig],embedding_dim: int = 768,hidden_dim: int = 256,max_selected_experts: int = 2,device: str = "cuda"):
+    def __init__(self,topic_configs: List[TopicConfig],embedding_dim: int = 384,hidden_dim: int = 256,max_selected_experts: int = 2,device: str = "cuda",load_8bit: bool = True,load_4bit: bool = False,lora_options: Optional[Dict[str, Any]] = None):
         self.topic_configs = topic_configs
         self.device = device
         self.num_experts = len(topic_configs)
         self.experts: Dict[str, Expert] = {}
         self.expert_list: List[Expert] = []
         for conf in topic_configs:
-            expert = Expert(conf, dev=device)
+            expert = Expert(conf, dev=device,load_8bit=load_8bit,load_4bit=load_4bit,lora_options=lora_options)
             self.experts[conf.name] = expert
             self.expert_list.append(expert)
         self.router = Router(embed_dim=embedding_dim,n_experts=self.num_experts,hidden_dim=hidden_dim,mx_experts=max_selected_experts)
@@ -227,7 +240,31 @@ class MoEModel:
         cp = torch.load(load_path, map_location=self.device)
         self.router.load_state_dict(cp["router_state_dict"])
         logger.info("Router loaded")
-    
+
+    # Load per expert LoRA adapters and router weights
+    def load_checkpoints(self, adapter_dir: Optional[str] = None, router_path: Optional[str] = None, strict: bool = False):
+        loaded = {"adapters": [], "router": False, "missing": []}
+        if adapter_dir:
+            for expert in self.expert_list:
+                path =  Path(adapter_dir) / expert.cfg.name
+                if path.is_dir() and (path / "adapter_config.json").exists():
+                    expert.load_lora(str(path))
+                    loaded["adapters"].append(expert.cfg.name)
+                else:
+                    loaded["missing"].append(str(path))
+        if router_path:
+            path = Path(router_path)
+            if path.is_file():
+                checkpoint = torch.load(path, map_location=self.device)
+                names = checkpoint.get("expert_names")
+                if names and names != [cfg.name for cfg in self.topic_configs]: raise ValueError("Router checkpoint expert order does not match the configured experts")
+                self.router.load_state_dict(checkpoint["router_state_dict"])
+                loaded["router"] = True
+            else:
+                loaded["missing"].append(str(path))
+        if strict and loaded["missing"]: raise FileNotFoundError("Missing model checkpoints: " + ", ".join(loaded["missing"]))
+        return loaded
+
     def save_all_loras(self, base_dir: str):
         base_path = Path(base_dir)
         base_path.mkdir(parents=True, exist_ok=True)
@@ -240,6 +277,7 @@ class MoEModel:
     
     def get_router_model(self) -> Router: return self.router
 
+QwenExpert = Expert
 
 def create_default_topics() -> List[TopicConfig]:
     return [

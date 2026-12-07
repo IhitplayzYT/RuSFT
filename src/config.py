@@ -20,7 +20,7 @@ class LoRAConfig:
 
 @dataclass
 class RouterConfig:
-    embed_dim: int = 768
+    embed_dim: int = 384
     hidden_dim: int = 256
     mx_experts: int = 3 # 3 max experts per request
     dropout: float = 0.1
@@ -30,7 +30,7 @@ class RouterConfig:
 
 @dataclass
 class VectorDBConfig:
-    embed_dim: int = 768
+    embed_dim: int = 384
     embed_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     db_path: str = "./data/vector_dbs"
     idx_type: str = "flat"
@@ -49,6 +49,7 @@ class RAGConfig:
     ctx_template: str = "Context: {context}\n\nQuestion: {question}"
     combine_ctxs: bool = True
     mx_ctx_per_expert: int = 3
+    response_fusion: str = "synthesize"
 
 @dataclass
 class SFTConfig:
@@ -113,11 +114,29 @@ class Config:
         config_path = Path(config_path)
         if not config_path.exists(): raise FileNotFoundError(f"Config file not found: {config_path}")
         data = toml.load(config_path)
-        x = []
-        for table in data.get("topics", []): x.append(TopicConfig(**table))
-        return cls(model=ModelConfig(**data.get("model", {})),lora=LoRAConfig(**data.get("lora", {})),router=RouterConfig(**data.get("router", {})),vector_db=VectorDBConfig(**data.get("vector_db", {})),rag=RAGConfig(**data.get("rag", {})),sft=SFTConfig(**data.get("sft", {})),ppo=PPOConfig(**data.get("ppo", {})),topics=x) 
+        def aliases(section, mapping):
+            values = dict(data.get(section, {}))
+            for old, new in mapping.items():
+                if old in values:
+                    if new not in values: values[new] = values[old]
+                    values.pop(old)
+            return values
+        model = aliases("model", {"base_model": "model", "load_in_8bit": "in_8bit", "load_in_4bit": "in_4bit", "device": "dev"})
+        lora = aliases("lora", {"r": "rank", "lora_alpha": "alpha", "target_modules": "trgt_mods", "lora_dropout": "dropout"})
+        router = aliases("router", {"embedding_dim": "embed_dim", "max_selected_experts": "mx_experts", "learning_rate": "lr", "weight_decay": "w_decay"})
+        vector_db = aliases("vector_db", {"embedding_dim": "embed_dim", "embedding_model": "embed_model", "base_db_path": "db_path", "index_type": "idx_type", "promotion_threshold": "promote_thresh", "promotion_window": "promote_window", "max_router_entries": "mx_router_entries"})
+        rag = aliases("rag", {"similarity_threshold": "similarity_thresh", "max_context_length": "mx_ctx_len", "use_reranking": "rerank", "max_context_per_expert": "mx_ctx_per_expert"})
+        sft = aliases("sft", {"num_train_epochs": "n_epochs", "per_device_train_batch_size": "per_dev_train_batch_sz", "per_device_eval_batch_size": "per_dev_eval_batch_sz", "gradient_accumulation_steps": "grad_accum_steps", "learning_rate": "lr", "max_seq_length": "max_seq_len", "gradient_checkpointing": "grad_checkpoint", "lr_scheduler_type": "lr_scheduler", "weight_decay": "w_decay", "save_total_limit": "mx_saves"})
+        ppo = aliases("ppo", {"learning_rate": "lr", "batch_size": "batch_sz", "mini_batch_size": "mini_batch_sz", "gradient_accumulation_steps": "grad_accum_steps", "cliprange": "clip"})
+        topics = []
+        for raw in data.get("topics", []):
+            table = dict(raw)
+            if "vector_db_path" in table:
+                if "db_path" not in table: table["db_path"] = table["vector_db_path"]
+                table.pop("vector_db_path")
+            topics.append(TopicConfig(**table))
+        return cls(model=ModelConfig(**model),lora=LoRAConfig(**lora),router=RouterConfig(**router),vector_db=VectorDBConfig(**vector_db),rag=RAGConfig(**rag),sft=SFTConfig(**sft),ppo=PPOConfig(**ppo),topics=topics)
 
-    @classmethod    
     def to_toml(self, save_path: str):
         pth = Path(save_path)
         pth.parent.mkdir(parents=True, exist_ok=True)
@@ -130,7 +149,7 @@ class Config:
         cfg = cls()
         cfg.topics = [TopicConfig(name="coding"),TopicConfig(name="mathematics"),TopicConfig(name="science"),TopicConfig(name="general")]
         for topic in cfg.topics:
-            if topic.model_path is None: topic.model_path = cfg.model.base_model
+            if topic.model_path is None: topic.model_path = cfg.model.model
         return cfg
 
 
