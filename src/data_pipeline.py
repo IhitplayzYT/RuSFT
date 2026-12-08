@@ -92,7 +92,7 @@ class DataIngestor:
         if suffix == '.pdf':
             return cls.ingest_pdf(file_path)
         elif suffix in ['.md', '.markdown']:
-            return cls.ingest_markdown(file_path)
+            return cls.ingest_md(file_path)
         elif suffix in ['.txt', '.rst', '.asciidoc']:
             return cls.ingest_text(file_path)
         elif suffix in ['.html', '.htm']:

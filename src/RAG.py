@@ -151,16 +151,16 @@ class MoERAGSystem:
             raise RuntimeError("Router selected no experts for this query")
         if len(expert_responses) == 1:
             combined_response = expert_responses[0]["response"]
-        elif self.config.response_fusion == "highest_weight":
+        elif self.config.fusion == "highest_weight":
             combined_response = max(expert_responses, key=lambda x: x["weight"])["response"]
-        elif self.config.response_fusion == "consensus":
+        elif self.config.fusion == "consensus":
             combined_response = MoEModel.overlap_heuristic(expert_responses)
-        elif self.config.response_fusion == "concatenate":
+        elif self.config.fusion == "concatenate":
             combined_response = "\n\n".join(
                 f"### {item['expert_name']} (router weight: {item['weight']:.3f})\n{item['response']}"
                 for item in expert_responses
             )
-        elif self.config.response_fusion == "synthesize":
+        elif self.config.fusion == "synthesize":
             synthesizer = max(expert_responses, key=lambda x: x["weight"])
             expert = self.moe_model.get_expert_by_name(synthesizer["expert_name"])
             candidates = "\n\n".join(
@@ -176,7 +176,7 @@ class MoERAGSystem:
             )
             combined_response = expert.generate(prompt, max_new_tokens=max_new_tokens, temperature=temperature)
         else:
-            raise ValueError(f"Unknown response_fusion strategy: {self.config.response_fusion}")
+            raise ValueError(f"Unknown response fusion strategy: {self.config.fusion}")
         return {"combined_response": combined_response,"expert_responses": expert_responses,"routing_info": routing_result["router_output"],"query": query}
     
     def batch_query(self,queries: List[str],max_new_tokens: int = 512,temperature: float = 0.7,use_rag: bool = True,use_router_rag: bool = True) -> List[Dict[str, Any]]:
@@ -237,8 +237,11 @@ class RAGDataLoader:
                     data = json.loads(line)
                 except json.JSONDecodeError as exc:
                     raise ValueError(f"Invalid JSONL at {file_path}:{line_number}: {exc}") from exc
-                if isinstance(data, dict) and "text" in data:
-                    ret.append(data)
+                if isinstance(data, dict):
+                    text = data.get("text", data.get("content"))
+                    if text:
+                        data["text"] = str(text)
+                        ret.append(data)
         logger.info(f"Loaded {len(ret)} documents from {file_path}")
         return ret
     

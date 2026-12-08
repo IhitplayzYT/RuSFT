@@ -1,7 +1,12 @@
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any
-import toml
+import json
 from pathlib import Path
+try: import toml
+except ImportError:
+    toml = None
+    try: import tomllib
+    except ImportError: import tomli as tomllib
 
 @dataclass
 class ModelConfig:
@@ -113,7 +118,9 @@ class Config:
     def from_toml(cls, config_path: str) -> "Config":
         config_path = Path(config_path)
         if not config_path.exists(): raise FileNotFoundError(f"Config file not found: {config_path}")
-        data = toml.load(config_path)
+        if toml is not None: data = toml.load(config_path)
+        else:
+            with config_path.open("rb") as stream: data = tomllib.load(stream)
         def aliases(section, mapping):
             values = dict(data.get(section, {}))
             for old, new in mapping.items():
@@ -141,9 +148,10 @@ class Config:
         pth = Path(save_path)
         pth.parent.mkdir(parents=True, exist_ok=True)
         data = {"model": self.model.__dict__,"lora": self.lora.__dict__,"router": self.router.__dict__,"vector_db": self.vector_db.__dict__,"rag": self.rag.__dict__,"sft": self.sft.__dict__,"ppo": self.ppo.__dict__,"topics": [topic.__dict__ for topic in self.topics]}
-        with open(pth, "w") as f:
-            toml.dump(data, f)
-    
+        if toml is not None:
+            with open(pth, "w", encoding="utf-8") as f: toml.dump(data, f)
+            return
+            
     @classmethod
     def get_default_config(cls) -> "Config":
         cfg = cls()
@@ -151,7 +159,6 @@ class Config:
         for topic in cfg.topics:
             if topic.model_path is None: topic.model_path = cfg.model.model
         return cfg
-
 
 def create_default_config_file(save_path: str = "./config/moe_config.toml"):
     ret = Config.get_default_config()
