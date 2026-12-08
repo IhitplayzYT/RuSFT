@@ -9,10 +9,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 from model import MoEModel, TopicConfig 
 from vectors import VectorDBWrangler
 from train import MoETrainer, SFTConfig, PPOConfig, create_router_training_data
-from RAG import MoERAGSystem, RAGConfig, create_rag_system, RAGDataLoader
+from RAG import RAGConfig, create_rag_system, RAGDataLoader
 from config import Config, create_default_config_file
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="MoE System Training and Inference")
     subparsers = parser.add_subparsers(dest="command", help="Command to run")
     train_parser = subparsers.add_parser("train", help="Train the MoE system")
@@ -39,7 +39,18 @@ def parse_args():
     data_parser.add_argument("--data-dir", type=str, required=True,help="Directory containing documents")
     data_parser.add_argument("--chunk-size", type=int, default=500,help="Chunk size for document splitting")
     data_parser.add_argument("--chunk-overlap", type=int, default=50, help="Character overlap between neighboring chunks")
-    return parser.parse_args()
+    return parser.parse_args(argv)
+
+def load_config(config_path: str) -> Config:
+    path = Path(config_path)
+    if path.exists(): return Config.from_toml(str(path))
+    logger.warning(f"Config file not found: {path}, using defaults")
+    return Config.get_default_config()
+
+def create_vector_wrangler(config: Config) -> VectorDBWrangler:
+    enabled_topics = [topic for topic in config.topics if topic.enabled]
+    if not enabled_topics: raise ValueError("At least one topic must be enabled in the configuration")
+    return VectorDBWrangler(topic_names=[topic.name for topic in enabled_topics],embed_dim=config.vector_db.embed_dim,base_db_path=config.vector_db.db_path,embedding_model=config.vector_db.embed_model,router_promotion_threshold=config.vector_db.promote_thresh,router_promotion_window=config.vector_db.promote_window)
 
 def setup_system(config: Config) -> tuple[MoEModel, VectorDBWrangler]:
     logger.info("MoE setup started")
@@ -52,7 +63,7 @@ def setup_system(config: Config) -> tuple[MoEModel, VectorDBWrangler]:
         topic_configs.append(TopicConfig(name=topic_config.name,model_path=topic_config.model_path or config.model.model,lora_path=topic_config.lora_path,vector_db_path=topic_config.db_path,enabled=True,weight=topic_config.weight))
     if not topic_configs: raise ValueError("Atleast 1 topic must be in config")
     model = MoEModel(topic_configs=topic_configs,embedding_dim=config.router.embed_dim,hidden_dim=config.router.hidden_dim,max_selected_experts=config.router.mx_experts,device=dev,load_8bit=config.model.in_8bit,load_4bit=config.model.in_4bit,lora_options={"rank": config.lora.rank,"alpha": config.lora.alpha,"target_modules": config.lora.trgt_mods,"dropout": config.lora.dropout,"bias": config.lora.bias})
-    vdb = VectorDBWrangler(topic_names=[t.name for t in topic_configs],embed_dim=config.vector_db.embed_dim,base_db_path=config.vector_db.db_path,embedding_model=config.vector_db.embed_model,router_promotion_threshold=config.vector_db.promote_thresh,router_promotion_window=config.vector_db.promote_window)
+    vdb = create_vector_wrangler(config)
     logger.info("MoE setup done")
     return model,vdb 
 
@@ -126,16 +137,13 @@ def train_system(args):
 
 def run_inference(args):
     logger.info("Started inference")
-    if Path(args.config).exists(): config = Config.from_toml(args.config)
-    else:
-        logger.warning(f"Config file not found: {args.config}, using defaults")
-        config = Config.get_default_config()
+    config = load_config(args.config)
     model, vdb = setup_system(config)
     adapter_dir = Path(config.sft.output_dir) / "final"
     router_path = Path(config.sft.output_dir) / "router_final.pt"
     loaded = model.load_checkpoints(str(adapter_dir), str(router_path))
     logger.info(f"Loaded checkpoints: adapters={loaded['adapters']}, router={loaded['router']}")
-    rag_sys = create_rag_system(moe_model=model,vector_wrangler=vdb,config= RAGConfig(top_k=config.rag.top_k,sim_thresh=config.rag.similarity_thresh,mx_ctx_l=config.rag.mx_ctx_len,use_rerank=config.rag.rerank,rerank_top_k=config.rag.rerank_top_k,mx_ctx_per=config.rag.mx_ctx_per_expert,fusion=config.rag.response_fusion))
+    rag_sys = create_rag_system(moe_model=model,vector_wrangler=vdb,config=RAGConfig(top_k=config.rag.top_k,sim_thresh=config.rag.similarity_thresh,mx_ctx_l=config.rag.mx_ctx_len,use_rerank=config.rag.rerank,rerank_top_k=config.rag.rerank_top_k,mx_ctx_per=config.rag.mx_ctx_per_expert,fusion=config.rag.response_fusion))
     result = rag_sys.query(query=args.query,use_rag=args.use_rag)
     logger.info(f"Query: {args.query}")
     logger.info(f"Response: {result['combined_response']}")
@@ -154,7 +162,7 @@ def setup_system_command(args):
         cfg = args.config
         create_default_config_file(cfg)
         logger.info(f"Created config at {cfg}")
-    cfg = Config.from_toml(args.cfg) if Path(args.cfg).exists() else Config.get_default_cfg()
+    cfg = load_config(args.config)
     Path(cfg.vector_db.db_path).mkdir(parents=True, exist_ok=True)
     Path(cfg.sft.output_dir).mkdir(parents=True, exist_ok=True)
     Path(cfg.ppo.output_dir).mkdir(parents=True, exist_ok=True)
@@ -162,19 +170,18 @@ def setup_system_command(args):
 
 def load_data_command(args):
     logger.info(f"Loading data for topic: {args.topic}")
-    if Path(args.config).exists(): config = Config.from_toml(args.config)
-    else:
-        logger.warning(f"Config file not found: {args.config}, using default")
-        config = Config.get_default_config()
-    model, vdb = setup_system(config)
-    rag_config = RAGConfig()
-    rag_system = create_rag_system(moe_model=model,vector_wrangler=vdb,config=rag_config)
+    config = load_config(args.config)
+    vdb = create_vector_wrangler(config)
+    if args.topic not in vdb.topic_names: raise ValueError(f"Topic {args.topic!r} is not enabled in the config. Enabled topics: {', '.join(vdb.topic_names)}")
     loader = RAGDataLoader()
-    documents = loader.load_documents_from_directory(args.data_dir)
+    data_path = Path(args.data_dir)
+    if data_path.is_file() and data_path.suffix.lower() == ".jsonl": documents = loader.load_documents_from_jsonl(str(data_path))
+    elif data_path.is_dir(): documents = loader.load_documents_from_directory(str(data_path))
+    else: raise FileNotFoundError(f"Data path is not a directory or JSONL file: {data_path}")
     chunked_docs = loader.chunk_documents(documents=documents,chunk_size=args.chunk_size,chunk_overlap=args.chunk_overlap)
-    entry_ids = rag_system.add_documents_to_expert_batch(topic=args.topic,documents=chunked_docs)
-    logger.info(f"Loaded {len(entry_ids)} chunks for topic {args.topic}")
-    vdb.save_all_dbs()
+    ids = [vdb.add_topic_db(args.topic,doc["text"],metadata=doc.get("metadata"),entry_id=doc.get("id")) for doc in chunked_docs]
+    logger.info(f"Loaded {len(ids)} chunks for topic {args.topic}")
+    vdb.save_all()
     logger.info("Data loading complete")
 
 if __name__ == "__main__":
